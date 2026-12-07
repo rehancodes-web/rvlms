@@ -161,7 +161,7 @@ def test_attendance_shows_overall_first_then_asks_subject(env):
     assert "DSA: 30/32" not in body                       # subject detail only after they pick
     assert body.index("Overall") < body.index("Which subject")
     rows = reply["interactive"]["action"]["sections"][0]["rows"]
-    assert [r["id"] for r in rows] == ["subj:DBMS", "subj:DSA", "subj:Maths", "attendance_all", "menu"]
+    assert [r["id"] for r in rows] == ["subj:DBMS", "subj:DSA", "subj:Maths", "absences", "attendance_all", "menu"]
 
 
 def test_picking_a_subject_low_attendance(env):
@@ -296,7 +296,7 @@ def test_asks_again_after_every_answer(env):
     ("can i see attendance pls", "Attendance"),
     ("show result", "Total:"),
     ("MARKS", "Total:"),
-    ("how many classes absent", "Attendance"),
+    ("how many classes absent", "Absent history"),
 ])
 def test_understands_typed_requests(env, typed, expected):
     bot, db, sender = env
@@ -313,3 +313,50 @@ def test_more_options_lists_add_and_switch(env):
     assert "(reply: switch)" not in last(sender, PARENT)   # only one child linked
     bot.handle(PARENT, text="link another child")
     assert db.get_session(PARENT).state == "awaiting_roll"
+
+
+def test_absent_history_grouped_by_day(env):
+    bot, db, sender = env
+    link(bot, PARENT, "21CS045")
+    bot.handle(PARENT, choice="absences")
+    msg = last(sender, PARENT)
+    assert "16 classes missed on 10 days* since Wed 4 Nov" in msg
+    assert "Fri 4 Dec: DBMS, Maths" in msg
+    assert "Sat 14 Nov: DBMS, DSA, Maths" in msg
+    assert msg.index("Fri 4 Dec:") < msg.index("Wed 4 Nov:")        # newest first
+    assert "(reply: attendance)" in msg                             # asked again
+
+
+@pytest.mark.parametrize("typed", ["absent history", "when was my child absent", "missed classes", "leave days"])
+def test_typed_absent_requests(env, typed):
+    bot, db, sender = env
+    link(bot, PARENT, "21CS045")
+    bot.handle(PARENT, text=typed)
+    assert "Absent history" in last(sender, PARENT)
+
+
+def test_absent_history_for_one_subject(env):
+    bot, db, sender = env
+    link(bot, PARENT, "21CS045")
+    bot.handle(PARENT, text="dsa absent")
+    msg = last(sender, PARENT)
+    assert "Absent history in DSA" in msg and "2 classes missed on 2 days" in msg
+    assert "Sat 28 Nov" in msg and "Fri 4 Dec" not in msg
+
+
+def test_subject_attendance_lists_absent_dates(env):
+    bot, db, sender = env
+    link(bot, PARENT, "21CS045")
+    bot.handle(PARENT, choice="subj:DBMS")
+    msg = last(sender, PARENT)
+    assert "Absent on: Fri 4 Dec, Wed 2 Dec, Sat 28 Nov, Wed 25 Nov, Sat 21 Nov (+5 more)" in msg
+    bot.handle(PARENT, choice="subj:DSA")
+    assert "Absent on: Sat 28 Nov, Sat 14 Nov" in last(sender, PARENT)
+    assert "more)" not in last(sender, PARENT)
+
+
+def test_no_absences_recorded(env):
+    bot, db, sender = env
+    link(bot, OTHER, "21ME012")
+    bot.handle(OTHER, text="absent")
+    assert "No absences recorded for Arjun Verma" in last(sender, OTHER)

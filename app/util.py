@@ -1,4 +1,25 @@
 import re
+from datetime import date, datetime
+
+DATE_FORMATS = ("%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%d.%m.%Y", "%d-%b-%Y", "%d %b %Y")
+
+
+def parse_date(raw: str) -> str | None:
+    """Accept the date styles Excel exports in India (2026-12-04, 04-12-2026, 04/12/2026, 4 Dec 2026).
+    Returns ISO 'YYYY-MM-DD', or None if it can't be read."""
+    raw = (raw or "").strip()
+    for f in DATE_FORMATS:
+        try:
+            return datetime.strptime(raw, f).date().isoformat()
+        except ValueError:
+            continue
+    return None
+
+
+def fmt_day(iso: str) -> str:
+    """'2026-12-04' -> 'Fri 4 Dec'"""
+    d = date.fromisoformat(iso)
+    return f"{d:%a} {d.day} {d:%b}"
 
 
 def normalize_phone(raw: str, country_code: str = "91") -> str:

@@ -14,6 +14,7 @@ parents message first and the bot only replies. that way almost everything goes 
 6. attendance shows the overall % first and which subjects are under 75%, then lists that student's own subjects to pick from. picking one shows classes attended out of total and how many classes in a row they need to get back to 75%, or how many they can still miss
 7. marks works the same way: the total for the latest exam first with the best and lowest subject and anything under 40%, then the subjects from that exam to pick from. picking one shows the marks plus the earlier exams in that subject and whether its gone up or down
 8. typing a subject name on its own asks if they want marks or attendance for it
+9. absent history lists the exact days they missed class, newest first, with the subjects missed each day. its under the attendance list, and each subject in attendance also shows its last 5 absent dates. typing "absent", "missed classes" or "dbms absent" works too
 
 parents with two kids at the college can link both and switch between them. STOP unsubscribes and START turns it back on
 
@@ -46,20 +47,22 @@ py -m pytest
 
 ## loading the data
 
-the college gives 3 csv files, which can be exported straight from excel or the erp
+the college gives 4 csv files, which can be exported straight from excel or the erp
 
 | file | columns |
 |---|---|
 | students | roll_no, name, program, semester, parent_phone |
 | marks | roll_no, exam_name, subject, marks, max_marks |
 | attendance | roll_no, subject, attended, total |
+| absences | roll_no, date, subject, period (period is optional), one row per missed class |
 
-there are examples in `samples/`. phone numbers can be written as `9876543210`, `09876543210` or `+91 98765 43210`
+there are examples in `samples/`. phone numbers can be written as `9876543210`, `09876543210` or `+91 98765 43210`, and dates as `2026-12-04`, `04-12-2026` or `04/12/2026`
 
 ```powershell
 py -m app.cli import-students samples\students.csv
 py -m app.cli import-marks samples\marks.csv
 py -m app.cli import-attendance samples\attendance.csv
+py -m app.cli import-absences samplesbsences.csv
 py -m app.cli notify "Sem 5 Internal 2"
 ```
 

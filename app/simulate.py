@@ -50,7 +50,7 @@ def main():
             continue
         before = len(sender.sent)
         known_ids = {"consent_yes", "consent_no", "marks", "attendance", "more", "switch", "add",
-                     "attendance_subjects", "attendance_all", "marks_subjects", "marks_all", "menu"}
+                     "attendance_subjects", "attendance_all", "marks_subjects", "marks_all", "absences", "menu"}
         is_choice = msg in known_ids or msg.lower().startswith(("student:", "subj:", "msubj:"))
         bot.handle(phone, text=None if is_choice else msg, choice=msg if is_choice else None)
         for payload in sender.sent[before:]:

@@ -11,7 +11,7 @@ import math
 import re
 
 from .db import Database, Student, now
-from .util import fmt_num, normalize_phone, normalize_roll, pct
+from .util import fmt_day, fmt_num, normalize_phone, normalize_roll, pct
 
 log = logging.getLogger("parent_connect.bot")
 
@@ -29,18 +29,21 @@ ALIASES = {
     "attendance_subjects": "attendance_subjects", "other subject": "attendance_subjects",
     "attendance_all": "attendance_all", "all subjects": "attendance_all",
     "marks_subjects": "marks_subjects", "marks_all": "marks_all",
+    "absences": "absences", "absent history": "absences",
 }
 
 # Typed requests: first keyword found wins, e.g. "can i see attendance pls" -> attendance
 KEYWORDS = [
     ("add", ("add student", "add my", "add child", "link another", "another child")),
-    ("attendance", ("attend", "present", "absent", "hajri")),
+    ("absences", ("absent", "absence", "missed", "leave", "bunk")),
+    ("attendance", ("attend", "present", "hajri")),
     ("marks", ("mark", "result", "score", "grade", "exam")),
     ("switch", ("switch", "sibling", "brother", "sister", "other child", "change student")),
 ]
 
 MAIN_BUTTONS = [("marks", "📊 Marks"), ("attendance", "📅 Attendance"), ("more", "☰ More options")]
 SUBJECT_BUTTONS = [("attendance_subjects", "📚 Other subject"), ("marks", "📊 Marks"), ("menu", "🏠 Main menu")]
+ABSENCE_BUTTONS = [("attendance", "📅 Attendance"), ("marks", "📊 Marks"), ("menu", "🏠 Main menu")]
 MARK_SUBJECT_BUTTONS = [("marks_subjects", "📚 Other subject"), ("attendance", "📅 Attendance"), ("menu", "🏠 Main menu")]
 
 
@@ -116,6 +119,10 @@ class Bot:
             # "dbms attendance" goes straight to that subject, plain "attendance" shows overall first
             subject = find_name(self._attendance_subject_names(active), key)
             return self._subject(phone, active, subject) if subject else self._attendance(phone, active)
+        if action == "absences":
+            # "dbms absent" shows only that subject's missed dates
+            subject = find_name(self._attendance_subject_names(active) + self.db.absence_subjects(active.roll_no), key)
+            return self._absences(phone, active, subject)
         if action == "attendance_subjects":
             return self._subject_list(phone, active, "Which subject would you like to check?")
         if action == "attendance_all":
@@ -223,13 +230,7 @@ class Bot:
 
     def _answer_and_ask(self, phone: str, answer: str):
         """Send the answer with the buttons under it, so the parent is asked what's next every time."""
-        ask = "\n\nWhat else would you like to see?"
-        if len(answer) + len(ask) <= 1024:  # WhatsApp's limit for a button message body
-            self.sender.send_buttons(phone, answer + ask, MAIN_BUTTONS)
-        else:
-            self.sender.send_text(phone, answer)
-            self.sender.send_buttons(phone, ask.strip(), MAIN_BUTTONS)
-        self.db.log(phone, "out", answer)
+        self._send_with_buttons(phone, answer, MAIN_BUTTONS)
 
     def _more_menu(self, phone: str, students: list[Student]):
         rows = []
@@ -340,13 +341,14 @@ class Bot:
         if not rows:
             return self._answer_and_ask(phone, f"Attendance for {st.name} hasn't been uploaded yet.")
         warn = self.s.attendance_warning
-        # WhatsApp lists hold 10 rows: up to 8 subjects + "all subjects" + "main menu"
+        # WhatsApp lists hold 10 rows: up to 7 subjects + absent history + all subjects + main menu
         options = [(f"subj:{r['subject']}", r["subject"],
                     "⚠️ Low attendance" if pct(r["attended"], r["total"]) < warn else "Tap to see attendance")
-                   for r in rows[:8]]
-        if len(rows) > 8:
+                   for r in rows[:7]]
+        if len(rows) > 7:
             body += "\n\nYou can also type a subject name."
-        options += [("attendance_all", "📋 All subjects", "Every subject in one message"),
+        options += [("absences", "🗓️ Absent history", "Dates of missed classes"),
+                    ("attendance_all", "📋 All subjects", "Every subject in one message"),
                     ("menu", "🏠 Main menu", "Marks and other options")]
         self.sender.send_list(phone, body, "Choose subject", options)
         self.db.log(phone, "out", body)
@@ -379,8 +381,41 @@ class Bot:
                 lines.append(f"\n{first} can miss up to {spare} more classes and still stay at {fmt_num(warn)}%."
                              if spare > 0 else
                              f"\n{first} can't miss any more classes without going below {fmt_num(warn)}%.")
-        self.sender.send_buttons(phone, "\n".join(lines) + "\n\nWhat else would you like to see?", SUBJECT_BUTTONS)
-        self.db.log(phone, "out", "\n".join(lines))
+        missed = self.db.absences(st.roll_no, row["subject"])
+        if missed:
+            shown = ", ".join(fmt_day(m["date"]) for m in missed[:5])
+            more = f" (+{len(missed) - 5} more)" if len(missed) > 5 else ""
+            lines.append(f"\n🗓️ Absent on: {shown}{more}")
+        self._send_with_buttons(phone, "\n".join(lines), SUBJECT_BUTTONS)
+
+    def _absences(self, phone: str, st: Student, subject: str | None = None):
+        """Dates the student missed class, newest first, grouped by day."""
+        rows = self.db.absences(st.roll_no, subject)
+        what = f" in {subject}" if subject else ""
+        if not rows:
+            return self._send_with_buttons(phone, f"No absences recorded for {st.name}{what}. ✅", ABSENCE_BUTTONS)
+        days: dict[str, list[str]] = {}
+        for r in rows:
+            label = r["subject"] + (f" ({r['period']})" if r["period"] else "")
+            days.setdefault(r["date"], []).append(label)
+        title = f"🗓️ *Absent history{what}* — {st.name} ({st.roll_no})"
+        lines = [title, "",
+                 f"*{len(rows)} class{'' if len(rows) == 1 else 'es'} missed on {len(days)} "
+                 f"day{'' if len(days) == 1 else 's'}* since {fmt_day(min(days))}", ""]
+        for date, subjects in list(days.items())[:15]:
+            lines.append(f"{fmt_day(date)}: {', '.join(subjects)}" if not subject else fmt_day(date))
+        if len(days) > 15:
+            lines.append(f"…and {len(days) - 15} earlier days")
+        self._send_with_buttons(phone, "\n".join(lines), ABSENCE_BUTTONS)
+
+    def _send_with_buttons(self, phone: str, text: str, buttons, ask: str = "What else would you like to see?"):
+        """Answer + buttons in one message, or two if it's over WhatsApp's 1024-character limit."""
+        if len(text) + len(ask) + 2 <= 1024:
+            self.sender.send_buttons(phone, f"{text}\n\n{ask}", buttons)
+        else:
+            self.sender.send_text(phone, text)
+            self.sender.send_buttons(phone, ask, buttons)
+        self.db.log(phone, "out", text)
 
     def _attendance_all(self, phone: str, st: Student):
         rows = self.db.attendance(st.roll_no)

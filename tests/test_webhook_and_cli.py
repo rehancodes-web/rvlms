@@ -130,3 +130,27 @@ def test_bad_marks_csv_rejected(env, tmp_path):
     bad.write_text("roll_no,exam_name,subject,marks,max_marks\n21CS045,X,Maths,60,50\n", encoding="utf-8")
     with pytest.raises(SystemExit):
         import_marks(db, str(bad))
+
+
+def test_absences_csv_accepts_indian_date_formats(env, tmp_path):
+    from app.cli import import_absences
+    _, db, _, _ = env
+    f = tmp_path / "a.csv"
+    f.write_text("roll_no,date,subject,period\n"
+                 "21me012,05-12-2026,Thermodynamics,P3\n"
+                 "21ME012,2026-12-01,Thermodynamics,\n"
+                 "21ME012,28/11/2026,Workshop,P1\n"
+                 "21ME012,28/11/2026,Workshop,P1\n", encoding="utf-8-sig")   # duplicate row ignored
+    assert import_absences(db, str(f)) == 4
+    rows = db.absences("21ME012")
+    assert [(r["date"], r["subject"], r["period"]) for r in rows] == [
+        ("2026-12-05", "Thermodynamics", "P3"), ("2026-12-01", "Thermodynamics", ""), ("2026-11-28", "Workshop", "P1")]
+
+
+def test_absences_csv_bad_date_rejected(env, tmp_path):
+    from app.cli import import_absences
+    _, db, _, _ = env
+    f = tmp_path / "a.csv"
+    f.write_text("roll_no,date,subject\n21ME012,yesterday,Workshop\n", encoding="utf-8")
+    with pytest.raises(SystemExit):
+        import_absences(db, str(f))

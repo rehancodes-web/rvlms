@@ -3,6 +3,7 @@
   py -m app.cli import-students students.csv     roll_no,name,program,semester,parent_phone
   py -m app.cli import-marks marks.csv           roll_no,exam_name,subject,marks,max_marks
   py -m app.cli import-attendance attendance.csv roll_no,subject,attended,total
+  py -m app.cli import-absences absences.csv     roll_no,date,subject[,period]  (one row per missed class)
   py -m app.cli notify "Sem 5 Internal 2"        send the results template to linked parents
   py -m app.cli seed-demo                        load sample data for testing
 """
@@ -13,13 +14,14 @@ import time
 
 from .config import Settings
 from .db import Database, now
-from .util import normalize_phone, normalize_roll
+from .util import normalize_phone, normalize_roll, parse_date
 from .whatsapp import make_sender
 
 COLUMNS = {
     "students": ["roll_no", "name", "program", "semester", "parent_phone"],
     "marks": ["roll_no", "exam_name", "subject", "marks", "max_marks"],
     "attendance": ["roll_no", "subject", "attended", "total"],
+    "absences": ["roll_no", "date", "subject"],  # optional 4th column: period
 }
 
 
@@ -88,6 +90,17 @@ def import_attendance(db: Database, path: str) -> int:
     return len(rows)
 
 
+def import_absences(db: Database, path: str) -> int:
+    rows = []
+    for r in read_csv(path, "absences"):
+        day = parse_date(r["date"])
+        if not day:
+            sys.exit(f"{path} line {r['_line']}: can't read date {r['date']!r} (use 2026-12-04 or 04-12-2026)")
+        rows.append((normalize_roll(r["roll_no"]), day, r["subject"], r.get("period", "")))
+    db.upsert_absences(rows)
+    return len(rows)
+
+
 def notify(db: Database, settings: Settings, sender, exam: str) -> tuple[int, int]:
     """Send the approved results template. Parents reply MARKS (or tap the button) to see marks."""
     sent = failed = 0
@@ -129,12 +142,20 @@ def seed_demo(db: Database, settings: Settings):
         ("21CS045", "DSA", 30, 32, t),
         ("21CS045", "DBMS", 20, 30, t),
     ])
+    # Matches the totals above: DBMS 10 missed, Maths 4, DSA 2
+    missed = {
+        "2026-12-04": ["DBMS", "Maths"], "2026-12-02": ["DBMS"], "2026-11-28": ["DBMS", "DSA"],
+        "2026-11-25": ["DBMS"], "2026-11-21": ["DBMS", "Maths"], "2026-11-18": ["DBMS"],
+        "2026-11-14": ["DBMS", "Maths", "DSA"], "2026-11-11": ["DBMS"], "2026-11-07": ["DBMS"],
+        "2026-11-04": ["DBMS", "Maths"],
+    }
+    db.upsert_absences([("21CS045", day, subj, "") for day, subjects in missed.items() for subj in subjects])
 
 
 def main(argv=None):
     p = argparse.ArgumentParser(prog="py -m app.cli", description="Parent Connect admin")
     sub = p.add_subparsers(dest="cmd", required=True)
-    for name in ("import-students", "import-marks", "import-attendance"):
+    for name in ("import-students", "import-marks", "import-attendance", "import-absences"):
         sub.add_parser(name).add_argument("csv_file")
     n = sub.add_parser("notify")
     n.add_argument("exam_name")
@@ -151,6 +172,8 @@ def main(argv=None):
         print(f"Imported {import_marks(db, args.csv_file)} mark rows")
     elif args.cmd == "import-attendance":
         print(f"Imported {import_attendance(db, args.csv_file)} attendance rows")
+    elif args.cmd == "import-absences":
+        print(f"Imported {import_absences(db, args.csv_file)} absences")
     elif args.cmd == "seed-demo":
         seed_demo(db, settings)
         print(f"Demo data loaded into {settings.db_path}")

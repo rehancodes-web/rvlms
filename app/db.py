@@ -50,6 +50,15 @@ CREATE TABLE IF NOT EXISTS attendance (
     PRIMARY KEY (roll_no, subject)
 );
 
+-- One row per missed class
+CREATE TABLE IF NOT EXISTS absences (
+    roll_no TEXT NOT NULL,
+    date    TEXT NOT NULL,                 -- YYYY-MM-DD
+    subject TEXT NOT NULL,
+    period  TEXT NOT NULL DEFAULT '',      -- optional, e.g. "P3" or "10:00"
+    PRIMARY KEY (roll_no, date, subject, period)
+);
+
 -- Meta retries webhooks; this stops the same message being handled twice
 CREATE TABLE IF NOT EXISTS processed_messages (
     msg_id      TEXT PRIMARY KEY,
@@ -177,6 +186,21 @@ class Database:
         return self._q("""SELECT exam_name, subject, marks, max_marks, published_at FROM marks
                           WHERE roll_no = ? AND subject = ? COLLATE NOCASE
                           ORDER BY published_at DESC, exam_name DESC""", (roll, subject))
+
+    def absences(self, roll: str, subject: str | None = None):
+        """Missed classes, newest first; optionally for one subject."""
+        if subject:
+            return self._q("""SELECT date, subject, period FROM absences
+                              WHERE roll_no = ? AND subject = ? COLLATE NOCASE
+                              ORDER BY date DESC, period""", (roll, subject))
+        return self._q("SELECT date, subject, period FROM absences WHERE roll_no = ? ORDER BY date DESC, subject, period",
+                       (roll,))
+
+    def absence_subjects(self, roll: str) -> list[str]:
+        return [r["subject"] for r in self._q("SELECT DISTINCT subject FROM absences WHERE roll_no = ?", (roll,))]
+
+    def upsert_absences(self, rows):
+        self._wmany("INSERT OR IGNORE INTO absences (roll_no, date, subject, period) VALUES (?, ?, ?, ?)", rows)
 
     def attendance(self, roll: str):
         return self._q("SELECT subject, attended, total, updated_at FROM attendance WHERE roll_no = ? ORDER BY subject",
