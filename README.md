@@ -62,7 +62,7 @@ there are examples in `samples/`. phone numbers can be written as `9876543210`, 
 py -m app.cli import-students samples\students.csv
 py -m app.cli import-marks samples\marks.csv
 py -m app.cli import-attendance samples\attendance.csv
-py -m app.cli import-absences samplesbsences.csv
+py -m app.cli import-absences samples\absences.csv
 py -m app.cli notify "Sem 5 Internal 2"
 ```
 
