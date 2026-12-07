@@ -1,0 +1,164 @@
+import pytest
+
+from app.bot import Bot
+from app.cli import seed_demo
+from app.config import Settings
+from app.db import Database
+from app.whatsapp import RecordingSender
+
+PARENT = "919876543210"      # parent of 21CS045 and 23CS112
+OTHER = "919123456780"       # parent of 21ME012
+STRANGER = "919000000000"
+
+
+@pytest.fixture
+def env(tmp_path):
+    settings = Settings(db_path=str(tmp_path / "t.db"), dry_run=True, university_name="Test Univ")
+    db = Database(settings.db_path)
+    seed_demo(db, settings)
+    sender = RecordingSender()
+    return Bot(db, sender, settings), db, sender
+
+
+def last(sender, to):
+    return sender.texts_to(to)[-1]
+
+
+def link(bot, phone, roll):
+    bot.handle(phone, text="hi")
+    bot.handle(phone, text=roll)
+    bot.handle(phone, choice="consent_yes")
+
+
+def test_first_message_asks_for_roll(env):
+    bot, db, sender = env
+    bot.handle(PARENT, text="Hi")
+    assert "roll number" in last(sender, PARENT)
+    assert db.get_session(PARENT).state == "awaiting_roll"
+
+
+def test_saying_hi_again_while_asked_for_roll_repeats_question(env):
+    bot, db, sender = env
+    bot.handle(PARENT, text="Hi")
+    bot.handle(PARENT, text="hello")
+    assert "roll number" in last(sender, PARENT)
+    assert "couldn't link" not in last(sender, PARENT)
+
+
+def test_wrong_parent_cannot_link_and_gets_same_reply_as_unknown_roll(env):
+    bot, db, sender = env
+    bot.handle(STRANGER, text="hi")
+    bot.handle(STRANGER, text="21CS045")       # real roll, wrong phone
+    wrong_phone = last(sender, STRANGER)
+    bot.handle(STRANGER, text="99XX999")       # roll that doesn't exist
+    unknown = last(sender, STRANGER)
+    assert "couldn't link" in wrong_phone
+    assert wrong_phone == unknown               # no way to probe which rolls exist
+    assert db.linked_students(STRANGER) == []
+
+
+def test_link_requires_consent_then_shows_menu(env):
+    bot, db, sender = env
+    bot.handle(PARENT, text="hi")
+    bot.handle(PARENT, text=" 21cs045 ")       # spaces / lowercase are fine
+    assert "Do you agree" in last(sender, PARENT)
+    assert db.linked_students(PARENT) == []    # not linked until YES
+    bot.handle(PARENT, choice="consent_yes")
+    assert [s.roll_no for s in db.linked_students(PARENT)] == ["21CS045"]
+    assert "Latest marks" in last(sender, PARENT)
+
+
+def test_consent_no_links_nothing(env):
+    bot, db, sender = env
+    bot.handle(PARENT, text="hi")
+    bot.handle(PARENT, text="21CS045")
+    bot.handle(PARENT, text="no")
+    assert db.linked_students(PARENT) == []
+    assert "nothing has been linked" in last(sender, PARENT)
+
+
+def test_marks_shows_latest_exam_with_total(env):
+    bot, db, sender = env
+    link(bot, PARENT, "21CS045")
+    bot.handle(PARENT, choice="marks")
+    msg = last(sender, PARENT)
+    assert "Sem 5 Internal 2" in msg and "Internal 1" not in msg
+    assert "DSA: 42/50" in msg
+    assert "Total: 115/150 (76.7%)" in msg
+
+
+def test_typed_number_works_like_menu(env):
+    bot, db, sender = env
+    link(bot, PARENT, "21CS045")
+    bot.handle(PARENT, text="1")
+    assert "Total:" in last(sender, PARENT)
+
+
+def test_attendance_flags_low_subjects(env):
+    bot, db, sender = env
+    link(bot, PARENT, "21CS045")
+    bot.handle(PARENT, text="attendance")
+    msg = last(sender, PARENT)
+    assert "DBMS: 20/30 (66.7%) ⚠️" in msg
+    assert "DSA: 30/32 (93.8%)" in msg and "93.8%) ⚠️" not in msg
+
+
+def test_no_data_messages(env):
+    bot, db, sender = env
+    link(bot, OTHER, "21ME012")
+    bot.handle(OTHER, text="attendance")
+    assert "hasn't been uploaded" in last(sender, OTHER)
+
+
+def test_siblings_add_and_switch(env):
+    bot, db, sender = env
+    link(bot, PARENT, "21CS045")
+    bot.handle(PARENT, choice="add")
+    bot.handle(PARENT, text="23CS112")
+    bot.handle(PARENT, choice="consent_yes")
+    assert len(db.linked_students(PARENT)) == 2
+    assert db.get_session(PARENT).active_roll == "23CS112"
+
+    bot.handle(PARENT, choice="switch")
+    assert "student:21CS045" in last(sender, PARENT)
+    bot.handle(PARENT, choice="student:21cs045")
+    bot.handle(PARENT, text="marks")
+    assert "Rahul Sharma" in last(sender, PARENT)
+
+
+def test_cannot_switch_to_someone_elses_child(env):
+    bot, db, sender = env
+    link(bot, PARENT, "21CS045")
+    bot.handle(PARENT, choice="student:21ME012")
+    bot.handle(PARENT, text="marks")
+    assert "Arjun" not in last(sender, PARENT)
+
+
+def test_cancel_while_adding_returns_to_menu(env):
+    bot, db, sender = env
+    link(bot, PARENT, "21CS045")
+    bot.handle(PARENT, text="add")
+    bot.handle(PARENT, text="cancel")
+    assert db.get_session(PARENT).state == "ready"
+    assert "Latest marks" in last(sender, PARENT)
+
+
+def test_stop_and_start(env):
+    bot, db, sender = env
+    link(bot, PARENT, "21CS045")
+    bot.handle(PARENT, text="STOP")
+    assert db.get_session(PARENT).opted_out
+    bot.handle(PARENT, text="marks")
+    assert "unsubscribed" in last(sender, PARENT)
+    bot.handle(PARENT, text="start")
+    assert not db.get_session(PARENT).opted_out
+    assert "Latest marks" in last(sender, PARENT)
+
+
+def test_phone_number_change_in_records_revokes_access(env):
+    bot, db, sender = env
+    link(bot, PARENT, "21CS045")
+    db.upsert_students([("21CS045", "Rahul Sharma", "B.Tech CSE", "5", "919999999999")])
+    bot.handle(PARENT, text="marks")
+    assert "Rahul" not in last(sender, PARENT)
+    assert [s.roll_no for s in db.linked_students(PARENT)] == []

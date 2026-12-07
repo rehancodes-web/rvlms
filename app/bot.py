@@ -1,0 +1,231 @@
+"""The parent conversation. Parents always message first; the bot only replies.
+
+States per WhatsApp number:
+  new              -> nothing linked yet
+  awaiting_roll    -> we asked for a roll number
+  awaiting_consent -> roll matched this number, waiting for YES
+  ready            -> at least one student linked, menu mode
+"""
+import logging
+
+from .db import Database, Student, now
+from .util import fmt_num, normalize_phone, normalize_roll, pct
+
+log = logging.getLogger("parent_connect.bot")
+
+STOP_WORDS = {"stop", "unsubscribe"}
+START_WORDS = {"start", "subscribe"}
+CANCEL_WORDS = {"cancel", "menu", "back"}
+GREETINGS = {"hi", "hii", "hello", "hey", "help", "namaste"}
+YES_WORDS = {"yes", "y", "consent_yes", "haan", "ha"}
+NO_WORDS = {"no", "n", "consent_no", "nahi"}
+
+ALIASES = {
+    "1": "marks", "marks": "marks", "mark": "marks", "result": "marks", "results": "marks", "view marks": "marks",
+    "2": "attendance", "attendance": "attendance",
+    "3": "switch", "switch": "switch", "switch student": "switch",
+    "4": "add", "add": "add", "add student": "add",
+}
+
+
+class Bot:
+    def __init__(self, db: Database, sender, settings):
+        self.db = db
+        self.sender = sender
+        self.s = settings
+
+    # ---------- entry point ----------
+    def handle(self, wa_phone: str, text: str | None = None, choice: str | None = None):
+        phone = normalize_phone(wa_phone, self.s.country_code)
+        raw = (text or "").strip()
+        key = (choice or raw).strip().lower()
+        self.db.log(phone, "in", choice or raw)
+
+        session = self.db.get_session(phone)
+        self.db.update_session(phone, last_inbound_at=now())  # opens Meta's 24h reply window
+
+        if key in STOP_WORDS:
+            return self._opt_out(phone)
+        if session.opted_out:
+            if key in START_WORDS:
+                return self._opt_in(phone)
+            return self._text(phone, "You've unsubscribed from updates. Send *START* to turn them back on.")
+
+        if session.state == "awaiting_roll":
+            return self._receive_roll(phone, raw, key)
+        if session.state == "awaiting_consent":
+            return self._receive_consent(phone, session.pending_roll, key)
+
+        students = self.db.linked_students(phone)
+        if not students:
+            return self._ask_roll(phone, first_time=True)
+
+        active = self._active(phone, session.active_roll, students)
+
+        if key.startswith("student:"):
+            return self._switch_to(phone, key.split(":", 1)[1].upper(), students)
+
+        action = ALIASES.get(key)
+        if action == "marks":
+            return self._marks(phone, active)
+        if action == "attendance":
+            return self._attendance(phone, active)
+        if action == "switch":
+            return self._switch_menu(phone, active, students)
+        if action == "add":
+            self.db.update_session(phone, state="awaiting_roll")
+            return self._text(phone, "Send the *roll number* of the student you want to add.\n\nSend *CANCEL* to go back.")
+        return self._menu(phone, active, students)
+
+    # ---------- linking ----------
+    def _ask_roll(self, phone: str, first_time: bool):
+        self.db.update_session(phone, state="awaiting_roll")
+        intro = f"👋 Welcome to *{self.s.university_name} Parent Connect*.\n\n" if first_time else ""
+        return self._text(phone, intro +
+                          "Please send your ward's *roll number* (for example 21CS045).\n\n"
+                          "We'll only link it if this WhatsApp number matches the parent mobile number "
+                          "in college records.")
+
+    def _receive_roll(self, phone: str, raw: str, key: str):
+        students = self.db.linked_students(phone)
+        if key in CANCEL_WORDS | GREETINGS:
+            if students:
+                self.db.update_session(phone, state="ready")
+                return self._menu(phone, self._active(phone, None, students), students)
+            return self._ask_roll(phone, first_time=False)
+
+        roll = normalize_roll(raw)
+        student = self.db.get_student(roll) if roll else None
+
+        # Same reply for "unknown roll" and "wrong phone", so nobody can probe which roll numbers exist.
+        if not student or student.parent_phone != phone:
+            log.info("Link refused for %s (roll %r)", phone, roll)
+            extra = "\nSend *CANCEL* to go back." if students else ""
+            return self._text(phone,
+                              "❌ We couldn't link this number to that roll number.\n\n"
+                              "Please check the roll number and try again. If it's correct, ask the college "
+                              "office to update the parent mobile number on record." + extra)
+
+        if self.db.is_linked(phone, roll):
+            self.db.update_session(phone, state="ready", active_roll=roll, pending_roll=None)
+            self._text(phone, f"{student.name} is already linked to this number.")
+            return self._menu(phone, student, self.db.linked_students(phone))
+
+        self.db.upsert_link(phone, roll, consent=False)
+        self.db.update_session(phone, state="awaiting_consent", pending_roll=roll)
+        return self._ask_consent(phone, student)
+
+    def _ask_consent(self, phone: str, student: Student):
+        self.sender.send_buttons(phone,
+                                 f"✅ Found *{student.name}* ({student.roll_no}).\n\n"
+                                 f"Do you agree to receive {student.name}'s marks, attendance and academic "
+                                 f"updates from {self.s.university_name} on this WhatsApp number?\n\n"
+                                 "You can send STOP at any time to unsubscribe.",
+                                 [("consent_yes", "Yes, I agree"), ("consent_no", "No")])
+        self.db.log(phone, "out", f"[consent request {student.roll_no}]")
+
+    def _receive_consent(self, phone: str, roll: str | None, key: str):
+        student = self.db.get_student(roll) if roll else None
+        if not student:  # record deleted meanwhile
+            self.db.update_session(phone, state="new", pending_roll=None)
+            return self._ask_roll(phone, first_time=False)
+
+        if key in YES_WORDS:
+            self.db.upsert_link(phone, roll, consent=True)
+            self.db.update_session(phone, state="ready", active_roll=roll, pending_roll=None)
+            self._text(phone, f"🎉 Linked to *{student.name}* ({self._describe(student)}).")
+            return self._menu(phone, student, self.db.linked_students(phone))
+
+        if key in NO_WORDS:
+            self.db.delete_link(phone, roll)
+            others = self.db.linked_students(phone)
+            self.db.update_session(phone, state="ready" if others else "new", pending_roll=None)
+            return self._text(phone, "No problem, nothing has been linked. Send *Hi* any time if you change your mind.")
+
+        return self._ask_consent(phone, student)
+
+    # ---------- menu & features ----------
+    def _active(self, phone: str, active_roll: str | None, students: list[Student]) -> Student:
+        for st in students:
+            if st.roll_no == active_roll:
+                return st
+        self.db.update_session(phone, active_roll=students[0].roll_no)
+        return students[0]
+
+    def _menu(self, phone: str, active: Student, students: list[Student]):
+        rows = [("marks", "📊 Latest marks", "Most recent exam results"),
+                ("attendance", "📅 Attendance", "Subject-wise attendance")]
+        if len(students) > 1:
+            rows.append(("switch", "👤 Switch student", f"{len(students)} students linked"))
+        rows.append(("add", "➕ Add student", "Link a brother or sister"))
+        self.sender.send_list(phone, f"Viewing: *{active.name}* ({active.roll_no})\n\nWhat would you like to see?",
+                              "Options", rows)
+        self.db.log(phone, "out", "[menu]")
+
+    def _marks(self, phone: str, st: Student):
+        exam, rows = self.db.latest_exam(st.roll_no)
+        if not rows:
+            return self._text(phone, f"No results have been published for {st.name} yet.\n\nSend *menu* for more options.")
+        got = sum(r["marks"] for r in rows)
+        out_of = sum(r["max_marks"] for r in rows)
+        lines = [f"📊 *{exam}*", f"{st.name} ({st.roll_no})", ""]
+        lines += [f"{r['subject']}: {fmt_num(r['marks'])}/{fmt_num(r['max_marks'])}" for r in rows]
+        lines += ["", f"*Total: {fmt_num(got)}/{fmt_num(out_of)} ({pct(got, out_of)}%)*", "", "Send *menu* for more options."]
+        return self._text(phone, "\n".join(lines))
+
+    def _attendance(self, phone: str, st: Student):
+        rows = self.db.attendance(st.roll_no)
+        if not rows:
+            return self._text(phone, f"Attendance for {st.name} hasn't been uploaded yet.\n\nSend *menu* for more options.")
+        warn = self.s.attendance_warning
+        lines = [f"📅 *Attendance* — {st.name} ({st.roll_no})", ""]
+        low = False
+        for r in rows:
+            p = pct(r["attended"], r["total"])
+            flag = " ⚠️" if p < warn else ""
+            low |= bool(flag)
+            lines.append(f"{r['subject']}: {r['attended']}/{r['total']} ({p}%){flag}")
+        attended = sum(r["attended"] for r in rows)
+        total = sum(r["total"] for r in rows)
+        lines += ["", f"*Overall: {pct(attended, total)}%*"]
+        if low:
+            lines.append(f"⚠️ = below {fmt_num(warn)}%")
+        lines += ["", "Send *menu* for more options."]
+        return self._text(phone, "\n".join(lines))
+
+    def _switch_menu(self, phone: str, active: Student, students: list[Student]):
+        if len(students) < 2:
+            return self._text(phone, f"Only {active.name} is linked to this number. "
+                                     "Choose *➕ Add student* in the menu to link another.")
+        rows = [(f"student:{st.roll_no}", st.name, f"{st.roll_no} · {self._describe(st)}") for st in students]
+        self.sender.send_list(phone, "Which student would you like to view?", "Choose student", rows)
+        self.db.log(phone, "out", "[switch list]")
+
+    def _switch_to(self, phone: str, roll: str, students: list[Student]):
+        chosen = next((st for st in students if st.roll_no == roll), students[0])
+        self.db.update_session(phone, active_roll=chosen.roll_no)
+        return self._menu(phone, chosen, students)
+
+    # ---------- opt out ----------
+    def _opt_out(self, phone: str):
+        self.db.update_session(phone, opted_out=1)
+        return self._text(phone, "You've been unsubscribed and won't get any more messages from us.\n"
+                                 "Send *START* any time to turn updates back on.")
+
+    def _opt_in(self, phone: str):
+        self.db.update_session(phone, opted_out=0, state="ready", pending_roll=None)
+        students = self.db.linked_students(phone)
+        if not students:
+            return self._ask_roll(phone, first_time=True)
+        self._text(phone, "✅ Updates are back on.")
+        return self._menu(phone, self._active(phone, None, students), students)
+
+    # ---------- helpers ----------
+    @staticmethod
+    def _describe(st: Student) -> str:
+        parts = [st.program, f"Sem {st.semester}" if st.semester else ""]
+        return ", ".join(p for p in parts if p) or "student"
+
+    def _text(self, phone: str, body: str):
+        self.sender.send_text(phone, body)
+        self.db.log(phone, "out", body)
