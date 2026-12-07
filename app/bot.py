@@ -7,6 +7,8 @@ States per WhatsApp number:
   ready            -> at least one student linked, menu mode
 """
 import logging
+import math
+import re
 
 from .db import Database, Student, now
 from .util import fmt_num, normalize_phone, normalize_roll, pct
@@ -24,6 +26,8 @@ ALIASES = {
     "1": "marks", "2": "attendance", "3": "more",
     "more": "more", "more options": "more", "other": "more", "options": "more",
     "add": "add", "add student": "add",
+    "attendance_subjects": "attendance_subjects", "other subject": "attendance_subjects",
+    "attendance_all": "attendance_all", "all subjects": "attendance_all",
 }
 
 # Typed requests: first keyword found wins, e.g. "can i see attendance pls" -> attendance
@@ -35,6 +39,7 @@ KEYWORDS = [
 ]
 
 MAIN_BUTTONS = [("marks", "📊 Marks"), ("attendance", "📅 Attendance"), ("more", "☰ More options")]
+SUBJECT_BUTTONS = [("attendance_subjects", "📚 Other subject"), ("marks", "📊 Marks"), ("menu", "🏠 Main menu")]
 
 
 def intent(key: str) -> str | None:
@@ -83,11 +88,20 @@ class Bot:
         if key.startswith("student:"):
             return self._switch_to(phone, key.split(":", 1)[1].upper(), students)
 
+        if key.startswith("subj:"):
+            return self._subject(phone, active, (choice or raw).split(":", 1)[1])
+
         action = intent(key)
         if action == "marks":
             return self._marks(phone, active)
         if action == "attendance":
-            return self._attendance(phone, active)
+            # "dbms attendance" goes straight to that subject, plain "attendance" shows overall first
+            subject = self._find_subject(active, key)
+            return self._subject(phone, active, subject) if subject else self._attendance(phone, active)
+        if action == "attendance_subjects":
+            return self._subject_list(phone, active, "Which subject would you like to check?")
+        if action == "attendance_all":
+            return self._attendance_all(phone, active)
         if action == "more":
             return self._more_menu(phone, students)
         if action == "switch":
@@ -95,6 +109,10 @@ class Bot:
         if action == "add":
             self.db.update_session(phone, state="awaiting_roll")
             return self._text(phone, "Send the *roll number* of the student you want to add.\n\nSend *CANCEL* to go back.")
+        if action is None:  # parent just typed a subject name, e.g. "maths"
+            subject = self._find_subject(active, key)
+            if subject:
+                return self._subject(phone, active, subject)
         return self._menu(phone, active, students)
 
     # ---------- linking ----------
@@ -208,6 +226,75 @@ class Bot:
         return self._answer_and_ask(phone, "\n".join(lines))
 
     def _attendance(self, phone: str, st: Student):
+        """Overall attendance first, then ask which subject they want to check."""
+        rows = self.db.attendance(st.roll_no)
+        if not rows:
+            return self._answer_and_ask(phone, f"Attendance for {st.name} hasn't been uploaded yet.")
+        warn = self.s.attendance_warning
+        attended = sum(r["attended"] for r in rows)
+        total = sum(r["total"] for r in rows)
+        overall = pct(attended, total)
+        low = [r["subject"] for r in rows if pct(r["attended"], r["total"]) < warn]
+
+        lines = [f"📅 *Attendance* — {st.name} ({st.roll_no})", "",
+                 f"*Overall: {overall}%*" + (" ⚠️" if overall < warn else " ✅"),
+                 f"{attended} of {total} classes attended across {len(rows)} subjects"]
+        if low:
+            lines += ["", f"⚠️ Below {fmt_num(warn)}% in: {', '.join(low)}"]
+        lines += ["", "Which subject would you like to check?"]
+        return self._subject_list(phone, st, "\n".join(lines))
+
+    def _subject_list(self, phone: str, st: Student, body: str):
+        """List the student's own subjects (from their attendance records) to pick from."""
+        rows = self.db.attendance(st.roll_no)
+        if not rows:
+            return self._answer_and_ask(phone, f"Attendance for {st.name} hasn't been uploaded yet.")
+        warn = self.s.attendance_warning
+        # WhatsApp lists hold 10 rows: up to 8 subjects + "all subjects" + "main menu"
+        options = [(f"subj:{r['subject']}", r["subject"],
+                    "⚠️ Low attendance" if pct(r["attended"], r["total"]) < warn else "Tap to see attendance")
+                   for r in rows[:8]]
+        if len(rows) > 8:
+            body += "\n\nYou can also type a subject name."
+        options += [("attendance_all", "📋 All subjects", "Every subject in one message"),
+                    ("menu", "🏠 Main menu", "Marks and other options")]
+        self.sender.send_list(phone, body, "Choose subject", options)
+        self.db.log(phone, "out", body)
+
+    def _find_subject(self, st: Student, key: str) -> str | None:
+        """Match a typed subject name against this student's subjects (longest name wins)."""
+        names = sorted((r["subject"] for r in self.db.attendance(st.roll_no)), key=len, reverse=True)
+        for name in names:
+            if re.search(rf"(?<!\w){re.escape(name.lower())}(?!\w)", key):
+                return name
+        return None
+
+    def _subject(self, phone: str, st: Student, subject: str):
+        row = next((r for r in self.db.attendance(st.roll_no)
+                    if r["subject"].lower() == subject.strip().lower()), None)
+        if not row:
+            return self._attendance(phone, st)
+        a, t = row["attended"], row["total"]
+        p = pct(a, t)
+        warn = self.s.attendance_warning
+        w = warn / 100
+        first = st.name.split()[0]
+        lines = [f"📅 *{row['subject']}* — {st.name}", "",
+                 f"Attended *{a} of {t}* classes",
+                 f"*{p}%*" + (f" ⚠️ below {fmt_num(warn)}%" if p < warn else " ✅")]
+        if 0 < w < 1:
+            if p < warn:
+                need = math.ceil((w * t - a) / (1 - w) - 1e-9)
+                lines.append(f"\n{first} needs to attend the next {need} classes in a row to reach {fmt_num(warn)}%.")
+            else:
+                spare = math.floor(a / w - t + 1e-9)
+                lines.append(f"\n{first} can miss up to {spare} more classes and still stay at {fmt_num(warn)}%."
+                             if spare > 0 else
+                             f"\n{first} can't miss any more classes without going below {fmt_num(warn)}%.")
+        self.sender.send_buttons(phone, "\n".join(lines) + "\n\nWhat else would you like to see?", SUBJECT_BUTTONS)
+        self.db.log(phone, "out", "\n".join(lines))
+
+    def _attendance_all(self, phone: str, st: Student):
         rows = self.db.attendance(st.roll_no)
         if not rows:
             return self._answer_and_ask(phone, f"Attendance for {st.name} hasn't been uploaded yet.")

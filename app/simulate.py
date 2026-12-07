@@ -49,8 +49,9 @@ def main():
             phone = msg.split(maxsplit=1)[1] if " " in msg else phone
             continue
         before = len(sender.sent)
-        known_ids = {"consent_yes", "consent_no", "marks", "attendance", "more", "switch", "add"}
-        is_choice = msg in known_ids or msg.lower().startswith("student:")
+        known_ids = {"consent_yes", "consent_no", "marks", "attendance", "more", "switch", "add",
+                     "attendance_subjects", "attendance_all", "menu"}
+        is_choice = msg in known_ids or msg.lower().startswith(("student:", "subj:"))
         bot.handle(phone, text=None if is_choice else msg, choice=msg if is_choice else None)
         for payload in sender.sent[before:]:
             safe_print("\nbot> " + render(payload).replace("\n", "\n     "))

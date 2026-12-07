@@ -94,13 +94,65 @@ def test_typed_number_works_like_menu(env):
     assert "Total:" in last(sender, PARENT)
 
 
-def test_attendance_flags_low_subjects(env):
+def test_attendance_shows_overall_first_then_asks_subject(env):
     bot, db, sender = env
     link(bot, PARENT, "21CS045")
-    bot.handle(PARENT, text="attendance")
+    bot.handle(PARENT, choice="attendance")
+    reply = sender.sent[-1]
+    body = reply["interactive"]["body"]["text"]
+    assert "Overall: 83.0%" in body and "78 of 94 classes" in body
+    assert "Below 75% in: DBMS" in body
+    assert "DSA: 30/32" not in body                       # subject detail only after they pick
+    assert body.index("Overall") < body.index("Which subject")
+    rows = reply["interactive"]["action"]["sections"][0]["rows"]
+    assert [r["id"] for r in rows] == ["subj:DBMS", "subj:DSA", "subj:Maths", "attendance_all", "menu"]
+
+
+def test_picking_a_subject_low_attendance(env):
+    bot, db, sender = env
+    link(bot, PARENT, "21CS045")
+    bot.handle(PARENT, choice="attendance")
+    bot.handle(PARENT, choice="subj:DBMS")
+    msg = last(sender, PARENT)
+    assert "Attended *20 of 30* classes" in msg and "66.7%" in msg and "below 75%" in msg
+    assert "Rahul needs to attend the next 10 classes in a row to reach 75%" in msg   # 30/40 = 75%
+    assert "(reply: attendance_subjects)" in msg                                     # asked again
+
+
+def test_picking_a_subject_good_attendance(env):
+    bot, db, sender = env
+    link(bot, PARENT, "21CS045")
+    bot.handle(PARENT, choice="subj:Maths")
+    msg = last(sender, PARENT)
+    assert "28 of 32" in msg and "87.5%" in msg
+    assert "Rahul can miss up to 5 more classes" in msg                               # 28/37 = 75.7%
+
+
+def test_other_subject_and_all_subjects(env):
+    bot, db, sender = env
+    link(bot, PARENT, "21CS045")
+    bot.handle(PARENT, choice="attendance_subjects")
+    assert "subj:DSA" in last(sender, PARENT) and "Overall" not in last(sender, PARENT)
+    bot.handle(PARENT, choice="attendance_all")
     msg = last(sender, PARENT)
     assert "DBMS: 20/30 (66.7%) ⚠️" in msg
     assert "DSA: 30/32 (93.8%)" in msg and "93.8%) ⚠️" not in msg
+
+
+@pytest.mark.parametrize("typed", ["dbms", "DBMS attendance", "attendance in dbms pls"])
+def test_typed_subject_goes_straight_to_it(env, typed):
+    bot, db, sender = env
+    link(bot, PARENT, "21CS045")
+    bot.handle(PARENT, text=typed)
+    assert "Attended *20 of 30* classes" in last(sender, PARENT)
+
+
+def test_subject_from_another_student_is_not_shown(env):
+    bot, db, sender = env
+    link(bot, PARENT, "21CS045")
+    bot.handle(PARENT, choice="subj:Thermodynamics")       # Arjun's subject, not Rahul's
+    assert "Thermodynamics" not in last(sender, PARENT)
+    assert "Overall" in last(sender, PARENT)
 
 
 def test_no_data_messages(env):
