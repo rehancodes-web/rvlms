@@ -28,6 +28,7 @@ ALIASES = {
     "add": "add", "add student": "add",
     "attendance_subjects": "attendance_subjects", "other subject": "attendance_subjects",
     "attendance_all": "attendance_all", "all subjects": "attendance_all",
+    "marks_subjects": "marks_subjects", "marks_all": "marks_all",
 }
 
 # Typed requests: first keyword found wins, e.g. "can i see attendance pls" -> attendance
@@ -40,6 +41,15 @@ KEYWORDS = [
 
 MAIN_BUTTONS = [("marks", "📊 Marks"), ("attendance", "📅 Attendance"), ("more", "☰ More options")]
 SUBJECT_BUTTONS = [("attendance_subjects", "📚 Other subject"), ("marks", "📊 Marks"), ("menu", "🏠 Main menu")]
+MARK_SUBJECT_BUTTONS = [("marks_subjects", "📚 Other subject"), ("attendance", "📅 Attendance"), ("menu", "🏠 Main menu")]
+
+
+def find_name(names: list[str], key: str) -> str | None:
+    """Find a subject name typed inside the message, e.g. 'dbms marks pls' -> 'DBMS' (longest name wins)."""
+    for name in sorted(names, key=len, reverse=True):
+        if re.search(rf"(?<!\w){re.escape(name.lower())}(?!\w)", key):
+            return name
+    return None
 
 
 def intent(key: str) -> str | None:
@@ -90,13 +100,21 @@ class Bot:
 
         if key.startswith("subj:"):
             return self._subject(phone, active, (choice or raw).split(":", 1)[1])
+        if key.startswith("msubj:"):
+            return self._mark_subject(phone, active, (choice or raw).split(":", 1)[1])
 
         action = intent(key)
         if action == "marks":
-            return self._marks(phone, active)
+            # "dbms marks" goes straight to that subject, plain "marks" shows the total first
+            subject = find_name(self._mark_subject_names(active), key)
+            return self._mark_subject(phone, active, subject) if subject else self._marks(phone, active)
+        if action == "marks_subjects":
+            return self._mark_subject_list(phone, active, "Which subject would you like to check?")
+        if action == "marks_all":
+            return self._marks_all(phone, active)
         if action == "attendance":
             # "dbms attendance" goes straight to that subject, plain "attendance" shows overall first
-            subject = self._find_subject(active, key)
+            subject = find_name(self._attendance_subject_names(active), key)
             return self._subject(phone, active, subject) if subject else self._attendance(phone, active)
         if action == "attendance_subjects":
             return self._subject_list(phone, active, "Which subject would you like to check?")
@@ -110,9 +128,16 @@ class Bot:
             self.db.update_session(phone, state="awaiting_roll")
             return self._text(phone, "Send the *roll number* of the student you want to add.\n\nSend *CANCEL* to go back.")
         if action is None:  # parent just typed a subject name, e.g. "maths"
-            subject = self._find_subject(active, key)
-            if subject:
-                return self._subject(phone, active, subject)
+            att = find_name(self._attendance_subject_names(active), key)
+            mk = find_name(self._mark_subject_names(active), key)
+            if att and mk:  # ask which one they meant
+                self.sender.send_buttons(phone, f"What would you like to see for *{mk}*?",
+                                         [(f"msubj:{mk}", "📊 Marks"), (f"subj:{att}", "📅 Attendance")])
+                return self.db.log(phone, "out", f"[marks or attendance for {mk}]")
+            if att:
+                return self._subject(phone, active, att)
+            if mk:
+                return self._mark_subject(phone, active, mk)
         return self._menu(phone, active, students)
 
     # ---------- linking ----------
@@ -215,6 +240,71 @@ class Bot:
         self.db.log(phone, "out", "[more menu]")
 
     def _marks(self, phone: str, st: Student):
+        """Total for the latest exam first, then ask which subject they want to check."""
+        exam, rows = self.db.latest_exam(st.roll_no)
+        if not rows:
+            return self._answer_and_ask(phone, f"No results have been published for {st.name} yet.")
+        got = sum(r["marks"] for r in rows)
+        out_of = sum(r["max_marks"] for r in rows)
+        total_pct = pct(got, out_of)
+        passing = self.s.pass_percent
+        lines = [f"📊 *{exam}* — {st.name} ({st.roll_no})", "",
+                 f"*Total: {fmt_num(got)}/{fmt_num(out_of)} ({total_pct}%)*" + (" ⚠️" if total_pct < passing else " ✅"),
+                 f"{len(rows)} subject{'' if len(rows) == 1 else 's'}"]
+        if len(rows) > 1:
+            by_pct = sorted(rows, key=lambda r: pct(r["marks"], r["max_marks"]))
+            best, worst = by_pct[-1], by_pct[0]
+            lines += ["", f"Best: {best['subject']} ({pct(best['marks'], best['max_marks'])}%)",
+                      f"Lowest: {worst['subject']} ({pct(worst['marks'], worst['max_marks'])}%)"]
+        low = [r["subject"] for r in rows if pct(r["marks"], r["max_marks"]) < passing]
+        if low:
+            lines += ["", f"⚠️ Below {fmt_num(passing)}% in: {', '.join(low)}"]
+        lines += ["", "Which subject would you like to check?"]
+        return self._mark_subject_list(phone, st, "\n".join(lines))
+
+    def _mark_subject_list(self, phone: str, st: Student, body: str):
+        """List the subjects in the student's latest exam to pick from."""
+        exam, rows = self.db.latest_exam(st.roll_no)
+        if not rows:
+            return self._answer_and_ask(phone, f"No results have been published for {st.name} yet.")
+        passing = self.s.pass_percent
+        options = [(f"msubj:{r['subject']}", r["subject"],
+                    f"⚠️ Below {fmt_num(passing)}%" if pct(r["marks"], r["max_marks"]) < passing else "Tap to see marks")
+                   for r in rows[:8]]  # 10-row WhatsApp limit, 2 kept for the rows below
+        if len(rows) > 8:
+            body += "\n\nYou can also type a subject name."
+        options += [("marks_all", "📋 All subjects", "Every subject in one message"),
+                    ("menu", "🏠 Main menu", "Attendance and other options")]
+        self.sender.send_list(phone, body, "Choose subject", options)
+        self.db.log(phone, "out", body)
+
+    def _mark_subject(self, phone: str, st: Student, subject: str):
+        """One subject: latest exam marks, plus earlier exams so parents see if it's going up or down."""
+        history = self.db.subject_history(st.roll_no, subject.strip())
+        if not history:
+            return self._marks(phone, st)
+        latest, earlier = history[0], history[1:]
+        p = pct(latest["marks"], latest["max_marks"])
+        passing = self.s.pass_percent
+        lines = [f"📊 *{latest['subject']}* — {st.name}", "",
+                 f"{latest['exam_name']}: *{fmt_num(latest['marks'])}/{fmt_num(latest['max_marks'])}*",
+                 f"*{p}%*" + (f" ⚠️ below {fmt_num(passing)}%" if p < passing else " ✅")]
+        if earlier:
+            lines += ["", "Earlier exams:"]
+            lines += [f"{r['exam_name']}: {fmt_num(r['marks'])}/{fmt_num(r['max_marks'])} "
+                      f"({pct(r['marks'], r['max_marks'])}%)" for r in earlier[:5]]
+            before = pct(earlier[0]["marks"], earlier[0]["max_marks"])
+            if p > before:
+                lines.append(f"\n📈 Up from {before}% in {earlier[0]['exam_name']}.")
+            elif p < before:
+                lines.append(f"\n📉 Down from {before}% in {earlier[0]['exam_name']}.")
+            else:
+                lines.append(f"\nSame as {earlier[0]['exam_name']}.")
+        self.sender.send_buttons(phone, "\n".join(lines) + "\n\nWhat else would you like to see?",
+                                 MARK_SUBJECT_BUTTONS)
+        self.db.log(phone, "out", "\n".join(lines))
+
+    def _marks_all(self, phone: str, st: Student):
         exam, rows = self.db.latest_exam(st.roll_no)
         if not rows:
             return self._answer_and_ask(phone, f"No results have been published for {st.name} yet.")
@@ -261,13 +351,11 @@ class Bot:
         self.sender.send_list(phone, body, "Choose subject", options)
         self.db.log(phone, "out", body)
 
-    def _find_subject(self, st: Student, key: str) -> str | None:
-        """Match a typed subject name against this student's subjects (longest name wins)."""
-        names = sorted((r["subject"] for r in self.db.attendance(st.roll_no)), key=len, reverse=True)
-        for name in names:
-            if re.search(rf"(?<!\w){re.escape(name.lower())}(?!\w)", key):
-                return name
-        return None
+    def _attendance_subject_names(self, st: Student) -> list[str]:
+        return [r["subject"] for r in self.db.attendance(st.roll_no)]
+
+    def _mark_subject_names(self, st: Student) -> list[str]:
+        return self.db.mark_subjects(st.roll_no)
 
     def _subject(self, phone: str, st: Student, subject: str):
         row = next((r for r in self.db.attendance(st.roll_no)

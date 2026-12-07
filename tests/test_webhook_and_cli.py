@@ -119,7 +119,9 @@ def test_csv_import_and_notify_only_consented_parents(env, tmp_path):
         "from": "919845000001", "id": "b1", "type": "button",
         "button": {"text": "View marks", "payload": "View marks"}}]}}]}]}
     post(client, payload)
-    assert "Circuits: 40/50" in sender.texts_to("919845000001")[-1]
+    reply = sender.texts_to("919845000001")[-1]
+    assert "Sem 3 Mid" in reply and "Total: 40/50 (80.0%)" in reply and "1 subject\n" in reply
+    assert "(reply: msubj:Circuits)" in reply
 
 
 def test_bad_marks_csv_rejected(env, tmp_path):

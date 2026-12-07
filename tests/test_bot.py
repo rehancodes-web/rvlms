@@ -77,14 +77,70 @@ def test_consent_no_links_nothing(env):
     assert "nothing has been linked" in last(sender, PARENT)
 
 
-def test_marks_shows_latest_exam_with_total(env):
+def test_marks_shows_total_first_then_asks_subject(env):
     bot, db, sender = env
     link(bot, PARENT, "21CS045")
     bot.handle(PARENT, choice="marks")
+    reply = sender.sent[-1]
+    body = reply["interactive"]["body"]["text"]
+    assert "Sem 5 Internal 2" in body and "Internal 1" not in body
+    assert "Total: 115/150 (76.7%)" in body and "3 subjects" in body
+    assert "Best: DSA (84.0%)" in body and "Lowest: DBMS (70.0%)" in body
+    assert "42/50" not in body                             # subject marks only after they pick
+    assert body.index("Total") < body.index("Which subject")
+    rows = reply["interactive"]["action"]["sections"][0]["rows"]
+    assert [r["id"] for r in rows] == ["msubj:DBMS", "msubj:DSA", "msubj:Maths", "marks_all", "menu"]
+
+
+def test_picking_a_marks_subject_shows_earlier_exams(env):
+    bot, db, sender = env
+    link(bot, PARENT, "21CS045")
+    bot.handle(PARENT, choice="msubj:DSA")
     msg = last(sender, PARENT)
-    assert "Sem 5 Internal 2" in msg and "Internal 1" not in msg
-    assert "DSA: 42/50" in msg
-    assert "Total: 115/150 (76.7%)" in msg
+    assert "Sem 5 Internal 2: *42/50*" in msg and "84.0%" in msg
+    assert "Sem 5 Internal 1: 35/50 (70.0%)" in msg
+    assert "Up from 70.0% in Sem 5 Internal 1" in msg
+    assert "(reply: marks_subjects)" in msg                # asked again
+
+
+def test_marks_subject_with_one_exam_and_low_score(env):
+    bot, db, sender = env
+    db.upsert_marks([("21CS045", "Sem 5 Internal 2", "Ethics", 15, 50, 1)])  # older publish time
+    link(bot, PARENT, "21CS045")
+    bot.handle(PARENT, text="ethics marks")
+    msg = last(sender, PARENT)
+    assert "15/50" in msg and "30.0%" in msg and "below 40%" in msg
+    assert "Earlier exams" not in msg
+    bot.handle(PARENT, choice="marks")
+    assert "Below 40% in: Ethics" in last(sender, PARENT)
+
+
+def test_marks_all_subjects_and_other_subject(env):
+    bot, db, sender = env
+    link(bot, PARENT, "21CS045")
+    bot.handle(PARENT, choice="marks_all")
+    msg = last(sender, PARENT)
+    assert "DSA: 42/50" in msg and "Total: 115/150 (76.7%)" in msg
+    bot.handle(PARENT, choice="marks_subjects")
+    assert "msubj:DSA" in last(sender, PARENT) and "Total" not in last(sender, PARENT)
+
+
+def test_typed_subject_in_both_asks_marks_or_attendance(env):
+    bot, db, sender = env
+    link(bot, PARENT, "21CS045")
+    bot.handle(PARENT, text="dbms")
+    msg = last(sender, PARENT)
+    assert "(reply: msubj:DBMS)" in msg and "(reply: subj:DBMS)" in msg
+    bot.handle(PARENT, choice="msubj:DBMS")
+    assert "35/50" in last(sender, PARENT)
+
+
+def test_marks_subject_from_another_student_is_not_shown(env):
+    bot, db, sender = env
+    link(bot, PARENT, "21CS045")
+    bot.handle(PARENT, choice="msubj:Thermodynamics")      # Arjun's subject
+    assert "29/50" not in last(sender, PARENT)
+    assert "Total: 115/150" in last(sender, PARENT)
 
 
 def test_typed_number_works_like_menu(env):
@@ -139,7 +195,7 @@ def test_other_subject_and_all_subjects(env):
     assert "DSA: 30/32 (93.8%)" in msg and "93.8%) ⚠️" not in msg
 
 
-@pytest.mark.parametrize("typed", ["dbms", "DBMS attendance", "attendance in dbms pls"])
+@pytest.mark.parametrize("typed", ["DBMS attendance", "attendance in dbms pls"])
 def test_typed_subject_goes_straight_to_it(env, typed):
     bot, db, sender = env
     link(bot, PARENT, "21CS045")
@@ -228,11 +284,12 @@ def test_menu_asks_with_buttons(env):
 def test_asks_again_after_every_answer(env):
     bot, db, sender = env
     link(bot, PARENT, "21CS045")
-    bot.handle(PARENT, choice="marks")
-    reply = sender.sent[-1]
-    assert reply["interactive"]["type"] == "button"
-    assert "Total: 115/150" in reply["interactive"]["body"]["text"]
-    assert "What else would you like to see?" in reply["interactive"]["body"]["text"]
+    for tap in ("marks", "attendance"):  # overview asks which subject
+        bot.handle(PARENT, choice=tap)
+        assert "Which subject would you like to check?" in last(sender, PARENT)
+    for tap in ("msubj:DSA", "subj:DSA"):  # subject detail asks what else
+        bot.handle(PARENT, choice=tap)
+        assert "What else would you like to see?" in last(sender, PARENT)
 
 
 @pytest.mark.parametrize("typed, expected", [

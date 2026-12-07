@@ -13,6 +13,7 @@ class Settings:
         self.university_name = env("UNIVERSITY_NAME", "University")
         self.country_code = env("DEFAULT_COUNTRY_CODE", "91")
         self.attendance_warning = float(env("ATTENDANCE_WARNING_PERCENT", "75"))
+        self.pass_percent = float(env("PASS_PERCENT", "40"))
 
         self.phone_number_id = env("WA_PHONE_NUMBER_ID", "")
         self.access_token = env("WA_ACCESS_TOKEN", "")

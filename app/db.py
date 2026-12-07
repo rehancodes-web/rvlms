@@ -168,6 +168,16 @@ class Database:
                        (roll, exam))
         return exam, rows
 
+    def mark_subjects(self, roll: str) -> list[str]:
+        return [r["subject"] for r in self._q("SELECT DISTINCT subject FROM marks WHERE roll_no = ? ORDER BY subject",
+                                              (roll,))]
+
+    def subject_history(self, roll: str, subject: str):
+        """All exams for one subject, newest first (subject matched case-insensitively)."""
+        return self._q("""SELECT exam_name, subject, marks, max_marks, published_at FROM marks
+                          WHERE roll_no = ? AND subject = ? COLLATE NOCASE
+                          ORDER BY published_at DESC, exam_name DESC""", (roll, subject))
+
     def attendance(self, roll: str):
         return self._q("SELECT subject, attended, total, updated_at FROM attendance WHERE roll_no = ? ORDER BY subject",
                        (roll,))

@@ -12,6 +12,8 @@ parents message first and the bot only replies. that way almost everything goes 
 4. parent taps "yes, i agree" to get updates (consent gets saved)
 5. after that the bot asks what they want to see with buttons for marks, attendance and more options (switch student, add student), and it asks again after every answer. typing stuff like "attendance pls" or "show result" works too
 6. attendance shows the overall % first and which subjects are under 75%, then lists that student's own subjects to pick from. picking one shows classes attended out of total and how many classes in a row they need to get back to 75%, or how many they can still miss
+7. marks works the same way: the total for the latest exam first with the best and lowest subject and anything under 40%, then the subjects from that exam to pick from. picking one shows the marks plus the earlier exams in that subject and whether its gone up or down
+8. typing a subject name on its own asks if they want marks or attendance for it
 
 parents with two kids at the college can link both and switch between them. STOP unsubscribes and START turns it back on
 
