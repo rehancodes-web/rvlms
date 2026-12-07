@@ -65,7 +65,7 @@ def test_link_requires_consent_then_shows_menu(env):
     assert db.linked_students(PARENT) == []    # not linked until YES
     bot.handle(PARENT, choice="consent_yes")
     assert [s.roll_no for s in db.linked_students(PARENT)] == ["21CS045"]
-    assert "Latest marks" in last(sender, PARENT)
+    assert "What would you like to see?" in last(sender, PARENT)
 
 
 def test_consent_no_links_nothing(env):
@@ -140,7 +140,7 @@ def test_cancel_while_adding_returns_to_menu(env):
     bot.handle(PARENT, text="add")
     bot.handle(PARENT, text="cancel")
     assert db.get_session(PARENT).state == "ready"
-    assert "Latest marks" in last(sender, PARENT)
+    assert "What would you like to see?" in last(sender, PARENT)
 
 
 def test_stop_and_start(env):
@@ -152,7 +152,7 @@ def test_stop_and_start(env):
     assert "unsubscribed" in last(sender, PARENT)
     bot.handle(PARENT, text="start")
     assert not db.get_session(PARENT).opted_out
-    assert "Latest marks" in last(sender, PARENT)
+    assert "What would you like to see?" in last(sender, PARENT)
 
 
 def test_phone_number_change_in_records_revokes_access(env):
@@ -162,3 +162,45 @@ def test_phone_number_change_in_records_revokes_access(env):
     bot.handle(PARENT, text="marks")
     assert "Rahul" not in last(sender, PARENT)
     assert [s.roll_no for s in db.linked_students(PARENT)] == []
+
+
+def test_menu_asks_with_buttons(env):
+    bot, db, sender = env
+    link(bot, PARENT, "21CS045")
+    menu = sender.sent[-1]
+    assert menu["interactive"]["type"] == "button"
+    ids = [b["reply"]["id"] for b in menu["interactive"]["action"]["buttons"]]
+    assert ids == ["marks", "attendance", "more"]
+
+
+def test_asks_again_after_every_answer(env):
+    bot, db, sender = env
+    link(bot, PARENT, "21CS045")
+    bot.handle(PARENT, choice="marks")
+    reply = sender.sent[-1]
+    assert reply["interactive"]["type"] == "button"
+    assert "Total: 115/150" in reply["interactive"]["body"]["text"]
+    assert "What else would you like to see?" in reply["interactive"]["body"]["text"]
+
+
+@pytest.mark.parametrize("typed, expected", [
+    ("can i see attendance pls", "Attendance"),
+    ("show result", "Total:"),
+    ("MARKS", "Total:"),
+    ("how many classes absent", "Attendance"),
+])
+def test_understands_typed_requests(env, typed, expected):
+    bot, db, sender = env
+    link(bot, PARENT, "21CS045")
+    bot.handle(PARENT, text=typed)
+    assert expected in last(sender, PARENT)
+
+
+def test_more_options_lists_add_and_switch(env):
+    bot, db, sender = env
+    link(bot, PARENT, "21CS045")
+    bot.handle(PARENT, choice="more")
+    assert "(reply: add)" in last(sender, PARENT)
+    assert "(reply: switch)" not in last(sender, PARENT)   # only one child linked
+    bot.handle(PARENT, text="link another child")
+    assert db.get_session(PARENT).state == "awaiting_roll"

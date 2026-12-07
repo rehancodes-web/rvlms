@@ -21,11 +21,29 @@ YES_WORDS = {"yes", "y", "consent_yes", "haan", "ha"}
 NO_WORDS = {"no", "n", "consent_no", "nahi"}
 
 ALIASES = {
-    "1": "marks", "marks": "marks", "mark": "marks", "result": "marks", "results": "marks", "view marks": "marks",
-    "2": "attendance", "attendance": "attendance",
-    "3": "switch", "switch": "switch", "switch student": "switch",
-    "4": "add", "add": "add", "add student": "add",
+    "1": "marks", "2": "attendance", "3": "more",
+    "more": "more", "more options": "more", "other": "more", "options": "more",
+    "add": "add", "add student": "add",
 }
+
+# Typed requests: first keyword found wins, e.g. "can i see attendance pls" -> attendance
+KEYWORDS = [
+    ("add", ("add student", "add my", "add child", "link another", "another child")),
+    ("attendance", ("attend", "present", "absent", "hajri")),
+    ("marks", ("mark", "result", "score", "grade", "exam")),
+    ("switch", ("switch", "sibling", "brother", "sister", "other child", "change student")),
+]
+
+MAIN_BUTTONS = [("marks", "📊 Marks"), ("attendance", "📅 Attendance"), ("more", "☰ More options")]
+
+
+def intent(key: str) -> str | None:
+    if key in ALIASES:
+        return ALIASES[key]
+    for action, words in KEYWORDS:
+        if any(w in key for w in words):
+            return action
+    return None
 
 
 class Bot:
@@ -65,11 +83,13 @@ class Bot:
         if key.startswith("student:"):
             return self._switch_to(phone, key.split(":", 1)[1].upper(), students)
 
-        action = ALIASES.get(key)
+        action = intent(key)
         if action == "marks":
             return self._marks(phone, active)
         if action == "attendance":
             return self._attendance(phone, active)
+        if action == "more":
+            return self._more_menu(phone, students)
         if action == "switch":
             return self._switch_menu(phone, active, students)
         if action == "add":
@@ -153,30 +173,44 @@ class Bot:
         return students[0]
 
     def _menu(self, phone: str, active: Student, students: list[Student]):
-        rows = [("marks", "📊 Latest marks", "Most recent exam results"),
-                ("attendance", "📅 Attendance", "Subject-wise attendance")]
+        """Ask the parent what they want to see, as buttons they can tap right in the chat."""
+        self.sender.send_buttons(phone, f"Viewing: *{active.name}* ({active.roll_no})\n\n"
+                                        "What would you like to see?", MAIN_BUTTONS)
+        self.db.log(phone, "out", "[menu]")
+
+    def _answer_and_ask(self, phone: str, answer: str):
+        """Send the answer with the buttons under it, so the parent is asked what's next every time."""
+        ask = "\n\nWhat else would you like to see?"
+        if len(answer) + len(ask) <= 1024:  # WhatsApp's limit for a button message body
+            self.sender.send_buttons(phone, answer + ask, MAIN_BUTTONS)
+        else:
+            self.sender.send_text(phone, answer)
+            self.sender.send_buttons(phone, ask.strip(), MAIN_BUTTONS)
+        self.db.log(phone, "out", answer)
+
+    def _more_menu(self, phone: str, students: list[Student]):
+        rows = []
         if len(students) > 1:
             rows.append(("switch", "👤 Switch student", f"{len(students)} students linked"))
         rows.append(("add", "➕ Add student", "Link a brother or sister"))
-        self.sender.send_list(phone, f"Viewing: *{active.name}* ({active.roll_no})\n\nWhat would you like to see?",
-                              "Options", rows)
-        self.db.log(phone, "out", "[menu]")
+        self.sender.send_list(phone, "What would you like to do?", "Choose", rows)
+        self.db.log(phone, "out", "[more menu]")
 
     def _marks(self, phone: str, st: Student):
         exam, rows = self.db.latest_exam(st.roll_no)
         if not rows:
-            return self._text(phone, f"No results have been published for {st.name} yet.\n\nSend *menu* for more options.")
+            return self._answer_and_ask(phone, f"No results have been published for {st.name} yet.")
         got = sum(r["marks"] for r in rows)
         out_of = sum(r["max_marks"] for r in rows)
         lines = [f"📊 *{exam}*", f"{st.name} ({st.roll_no})", ""]
         lines += [f"{r['subject']}: {fmt_num(r['marks'])}/{fmt_num(r['max_marks'])}" for r in rows]
-        lines += ["", f"*Total: {fmt_num(got)}/{fmt_num(out_of)} ({pct(got, out_of)}%)*", "", "Send *menu* for more options."]
-        return self._text(phone, "\n".join(lines))
+        lines += ["", f"*Total: {fmt_num(got)}/{fmt_num(out_of)} ({pct(got, out_of)}%)*"]
+        return self._answer_and_ask(phone, "\n".join(lines))
 
     def _attendance(self, phone: str, st: Student):
         rows = self.db.attendance(st.roll_no)
         if not rows:
-            return self._text(phone, f"Attendance for {st.name} hasn't been uploaded yet.\n\nSend *menu* for more options.")
+            return self._answer_and_ask(phone, f"Attendance for {st.name} hasn't been uploaded yet.")
         warn = self.s.attendance_warning
         lines = [f"📅 *Attendance* — {st.name} ({st.roll_no})", ""]
         low = False
@@ -190,13 +224,12 @@ class Bot:
         lines += ["", f"*Overall: {pct(attended, total)}%*"]
         if low:
             lines.append(f"⚠️ = below {fmt_num(warn)}%")
-        lines += ["", "Send *menu* for more options."]
-        return self._text(phone, "\n".join(lines))
+        return self._answer_and_ask(phone, "\n".join(lines))
 
     def _switch_menu(self, phone: str, active: Student, students: list[Student]):
         if len(students) < 2:
-            return self._text(phone, f"Only {active.name} is linked to this number. "
-                                     "Choose *➕ Add student* in the menu to link another.")
+            return self._answer_and_ask(phone, f"Only {active.name} is linked to this number. "
+                                               "Choose *☰ More options* then *➕ Add student* to link another.")
         rows = [(f"student:{st.roll_no}", st.name, f"{st.roll_no} · {self._describe(st)}") for st in students]
         self.sender.send_list(phone, "Which student would you like to view?", "Choose student", rows)
         self.db.log(phone, "out", "[switch list]")

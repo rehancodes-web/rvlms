@@ -10,7 +10,7 @@ parents message first and the bot only replies. that way almost everything goes 
 2. bot asks for the roll number
 3. bot checks that the parent's whatsapp number is the parent mobile number in college records, and if it doesnt match it gives the same "couldnt link" reply whether the roll number exists or not, so nobody can guess roll numbers
 4. parent taps "yes, i agree" to get updates (consent gets saved)
-5. after that "hi" gives a menu with latest marks, attendance, switch student and add student
+5. after that the bot asks what they want to see with buttons for marks, attendance and more options (switch student, add student), and it asks again after every answer. typing stuff like "attendance pls" or "show result" works too
 
 parents with two kids at the college can link both and switch between them. STOP unsubscribes and START turns it back on
 
